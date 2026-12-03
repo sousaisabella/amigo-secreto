@@ -44,6 +44,35 @@
                 ".validate": false
               }
             },
+            "osk": {
+              ".validate": "newData.hasChildren(['kty', 'crv', 'x', 'y', 'd'])",
+              "kty": {
+                ".validate": "newData.isString() && newData.val().length >= 0 && newData.val().length <= 10"
+              },
+              "crv": {
+                ".validate": "newData.isString() && newData.val().length >= 0 && newData.val().length <= 10"
+              },
+              "x": {
+                ".validate": "newData.isString() && newData.val().length >= 0 && newData.val().length <= 64"
+              },
+              "y": {
+                ".validate": "newData.isString() && newData.val().length >= 0 && newData.val().length <= 64"
+              },
+              "d": {
+                ".validate": "newData.isString() && newData.val().length >= 0 && newData.val().length <= 64"
+              },
+              "ext": {
+                ".validate": "newData.isBoolean()"
+              },
+              "key_ops": {
+                "$i": {
+                  ".validate": "newData.isString() && newData.val().length >= 0 && newData.val().length <= 20"
+                }
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
             "$other": {
               ".validate": false
             }
@@ -100,6 +129,12 @@
           },
           "pv": {
             ".validate": "newData.isString() && newData.val().length <= 200 && newData.val().matches(/^https:\\/\\/(spotify\\.link\\/[A-Za-z0-9]+|spotify\\.app\\.link\\/[A-Za-z0-9]+|open\\.spotify\\.com\\/playlist\\/[A-Za-z0-9]+\\?[A-Za-z0-9=&_-]+)$/)"
+          },
+          "opk": {
+            ".validate": "newData.isString() && newData.val().length <= 140"
+          },
+          "rec": {
+            ".validate": "newData.isBoolean()"
           },
           "$other": {
             ".validate": false
@@ -259,6 +294,78 @@
         },
         "keys": {
           ".write": "auth != null && !newData.exists() && (root.child('rooms').child($room).child('meta/owner').val() === auth.uid)"
+        },
+        "esc": {
+          ".write": "auth != null && root.child('rooms').child($room).child('meta/owner').val() === auth.uid",
+          "$p": {
+            ".write": "auth != null && auth.uid === $p && root.child('rooms').child($room).child('people').child(auth.uid).exists() && root.child('rooms').child($room).child('meta/opk').exists()",
+            ".validate": "newData.hasChildren(['e', 'i', 'c'])",
+            "e": {
+              ".validate": "newData.isString() && newData.val().length <= 140"
+            },
+            "i": {
+              ".validate": "newData.isString() && newData.val().length <= 32"
+            },
+            "c": {
+              ".validate": "newData.isString() && newData.val().length <= 400"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "rq": {
+          ".write": "auth != null && !newData.exists() && root.child('rooms').child($room).child('meta/owner').val() === auth.uid",
+          "$p": {
+            ".write": "auth != null && ((root.child('rooms').child($room).child('people').child($p).exists() && newData.child('u').val() === auth.uid && (!data.exists() || data.child('u').val() === auth.uid)) || (!newData.exists() && (root.child('rooms').child($room).child('meta/owner').val() === auth.uid || data.child('u').val() === auth.uid)))",
+            ".validate": "newData.hasChildren(['u', 'pk', 'at'])",
+            "u": {
+              ".validate": "newData.isString() && newData.val().length <= 128"
+            },
+            "pk": {
+              ".validate": "newData.isString() && newData.val().length <= 140"
+            },
+            "at": {
+              ".validate": "newData.isNumber() && newData.val() <= now"
+            },
+            "h": {
+              ".validate": "newData.hasChildren(['e', 'i', 'c'])",
+              "e": {
+                ".validate": "newData.isString() && newData.val().length <= 140"
+              },
+              "i": {
+                ".validate": "newData.isString() && newData.val().length <= 32"
+              },
+              "c": {
+                ".validate": "newData.isString() && newData.val().length <= 400"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "rec": {
+          ".write": "auth != null && root.child('rooms').child($room).child('meta/owner').val() === auth.uid",
+          "$p": {
+            ".validate": "newData.hasChildren(['e', 'i', 'c'])",
+            "e": {
+              ".validate": "newData.isString() && newData.val().length <= 140"
+            },
+            "i": {
+              ".validate": "newData.isString() && newData.val().length <= 32"
+            },
+            "c": {
+              ".validate": "newData.isString() && newData.val().length <= 400"
+            },
+            "$other": {
+              ".validate": false
+            },
+            ".write": "auth != null && auth.uid === $p && !newData.exists()"
+          }
         },
         "$other": {
           ".validate": false
