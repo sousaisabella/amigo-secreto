@@ -328,6 +328,21 @@
             "at": {
               ".validate": "newData.isNumber() && newData.val() <= now"
             },
+            "h": {
+              ".validate": "newData.hasChildren(['e', 'i', 'c'])",
+              "e": {
+                ".validate": "newData.isString() && newData.val().length <= 140"
+              },
+              "i": {
+                ".validate": "newData.isString() && newData.val().length <= 32"
+              },
+              "c": {
+                ".validate": "newData.isString() && newData.val().length <= 400"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
             "$other": {
               ".validate": false
             }

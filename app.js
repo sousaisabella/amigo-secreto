@@ -20,7 +20,7 @@
   let offT = null, D = null, es = null, pollT = null, snap = "", dirty = false, ptr = false, off = false, seq = 0;
   let msg = "", work = "", reveal = false, mine = { key: "" };
   const once = {};
-  const dr = { n: "", w: "", d: "", p: "", f: "", lt: "", lu: "", q: {}, a: {} };
+  const dr = { n: "", w: "", d: "", p: "", f: "", lt: "", lu: "", hint: "", q: {}, a: {} };
   /* links de resultado antigos (#x…) */
   let rec = null, bad = false, shown = false, loading = location.hash.length > 1;
   /* link pessoal (#A…): abre o resultado em qualquer navegador, com a chave que vai no próprio link */
@@ -421,31 +421,62 @@
     }
     work = ""; refresh(); render();
   }
-  /* vários perderam juntos num sorteio sem cópias: redistribui entre eles os resultados que sobraram */
-  async function approveGroup(list) {
+  /* vários perderam juntos num sorteio sem cópias: só devolve se der para saber EXATAMENTE o resultado original
+     de cada um (pelas regras do sorteio ou pelo que eles lembram); nunca troca nem sorteia de novo */
+  let GA = { key: "" };
+  async function analyzeGroup(list) {
     const r = R(), m = D.meta || {};
-    if (!r.osk) { msg = "Não encontrei a chave de recuperação neste aparelho. Entre com a mesma conta Google em que criou a festa."; render(); return; }
-    if (!confirm("Fazer um mini-sorteio entre " + list.map(x => nm(D.people[x])).join(", ") + "? O resto da festa não muda.")) return;
-    work = "rec"; msg = ""; render();
+    const key = JSON.stringify([list, D.rq, Object.keys(D.esc || {}), m.round]);
+    if (GA.key === key || !r.osk) return;
+    GA = { key, status: "busy" };
     try {
-      const ids = Object.keys((m.drawn && m.drawn.ids) || {}), taken = new Set();
+      const ids = Object.keys((m.drawn && m.drawn.ids) || {}), taken = new Set(), hint = {};
       for (const id of ids) { if (list.includes(id)) continue; if (!(D.esc && D.esc[id])) throw new Error("falta"); taken.add((await unseal(r.osk, D.esc[id])).r); }
+      for (const p of list) { const hb = D.rq[p] && D.rq[p].h; if (hb) { try { hint[p] = (await unseal(r.osk, hb)).g; } catch (e) {} } }
       const left = ids.filter(id => !taken.has(id)), ex = D.ex || {};
       const blocked = (a, b) => a === b || !!(ex[a] && ex[a][b]) || !!(ex[b] && ex[b][a]);
-      let map = null;
-      for (let t = 0; t < 5000 && !map; t++) {
-        const q = shuffle(left), mm = {}; let good = q.length === list.length;
-        list.forEach((a, i) => { if (!good || blocked(a, q[i])) good = false; else mm[a] = q[i]; });
-        if (good) map = mm;
+      const solve = useHints => {
+        const sols = [], perm = (rest, i2, acc) => {
+          if (sols.length > 50) return;
+          if (i2 === list.length) { sols.push(Object.assign({}, acc)); return; }
+          const a = list[i2];
+          rest.forEach((b, k) => { if (!blocked(a, b) && (!useHints || hint[a] === b)) { acc[a] = b; perm(rest.filter((_, x) => x !== k), i2 + 1, acc); delete acc[a]; } });
+        };
+        if (left.length === list.length) perm(left, 0, {});
+        return sols;
+      };
+      const byRules = solve(false);
+      if (GA.key !== key) return;
+      if (byRules.length === 1) GA = { key, status: "exact", map: byRules[0], byRules: true };
+      else {
+        /* só confia na memória se TODOS informarem e as respostas fecharem entre si e com o sorteio */
+        const missing = list.filter(p => !hint[p]);
+        if (missing.length) GA = { key, status: "ambiguous", missing };
+        else { const sols = solve(true); GA = sols.length === 1 ? { key, status: "exact", map: sols[0], byRules: false } : { key, status: "mismatch" }; }
       }
-      if (!map) throw new Error("sem saída");
+    } catch (e) { if (GA.key === key) GA = { key, status: "error" }; }
+    dirty = true; flush();
+  }
+  async function approveGroup(list) {
+    const m = D.meta || {};
+    if (GA.status !== "exact") return;
+    if (!confirm("Devolver o resultado original de " + list.map(x => nm(D.people[x])).join(" e ") + "?")) return;
+    work = "rec"; msg = ""; render();
+    try {
       const u = {}, del = {};
-      for (const p of list) { u["rec/" + p] = await seal(D.rq[p].pk, { r: map[p], rd: m.round || "" }); del["rq/" + p] = null; }
+      for (const p of list) { u["rec/" + p] = await seal(D.rq[p].pk, { r: GA.map[p], rd: m.round || "" }); del["rq/" + p] = null; }
       await api("", "PATCH", u);                      // primeiro os resultados, depois apaga os pedidos
       await api("", "PATCH", del);
       msg = "Pronto! " + list.map(x => nm(D.people[x])).join(" e ") + " já podem ver o resultado de novo.";
-    } catch (e) { msg = "Não consegui fazer o mini-sorteio entre eles (alguma restrição impede). Nesse caso, refaça o sorteio."; }
+    } catch (e) { msg = "Não consegui devolver. Confira sua conexão."; }
     work = ""; refresh(); render();
+  }
+  async function sendHint(g) {
+    const r = R(), m = D.meta || {};
+    if (!r.rq || !g || !m.opk) return;
+    try { await api("/rq/" + r.rq.p + "/h", "PUT", await seal(m.opk, { g })); r.rq.hinted = true; save(); msg = ""; }
+    catch (e) { msg = "Não consegui enviar. Confira sua conexão."; }
+    refresh(); render();
   }
   async function requestRecovery(p) {
     const r = R();
@@ -781,6 +812,13 @@
       h("p", { style: "margin:6px 0 4px" }, "Seu código de confirmação:"),
       h("div", { class: "code" }, vcode(r.rq.pk)),
       h("p", { style: "margin:0" }, "Mande este código para a organizadora pelo seu WhatsApp. Quando ela confirmar, seu resultado aparece aqui de novo."),
+      det("hint", r.rq.hinted ? "✓ Você informou quem lembra ter tirado (toque para mudar)" : "Lembra quem você tirou? (opcional)",
+        h("p", { class: "hint", style: "margin:0 0 8px" }, "Só ajuda se mais alguém perdeu o acesso junto com você. Ninguém vê sua resposta: o app só confere com o sorteio."),
+        h("div", { class: "row", style: "flex-wrap:nowrap" },
+          h("select", { class: "sel", "aria-label": "Quem você lembra ter tirado", onchange: e => { dr.hint = e.target.value; } },
+            h("option", { value: "" }, "Escolha…"),
+            people().filter(e2 => e2[0] !== r.rq.p && !LEGACY_ID.test(e2[0])).map(e2 => h("option", { value: e2[0], selected: dr.hint === e2[0] ? "selected" : null }, nm(e2[1])))),
+          h("button", { class: "btn", type: "button", onclick: () => sendHint(dr.hint) }, "Enviar"))),
       h("button", { class: "link", type: "button", onclick: () => { api("/rq/" + r.rq.p, "DELETE").catch(() => {}); delete r.rq; save(); render(); } }, "Cancelar pedido"));
     if (recovering && canRecover) return h("div", { class: "box join" },
       h("h2", { style: "margin-top:0" }, "🛟 Recuperar meu acesso"),
@@ -929,7 +967,7 @@
     const reqs = entries(D.rq).filter(e => e[1] && D.people && D.people[e[0]]);
     const reqIds = reqs.map(e => e[0]);
     const ready = p => !!(D.esc && D.esc[p]) || noCopy.every(x => x === p);
-    /* perderam juntos: todos os que estão sem cópia pediram ajuda → mini-sorteio entre eles */
+    /* perderam juntos: todos os que estão sem cópia pediram ajuda → só devolve se der para saber o resultado original de cada um */
     const group = noCopy.length > 1 && noCopy.every(x => reqIds.includes(x)) ? noCopy : null;
     const reqCard = ([p, q]) => {
       const ok2 = ready(p), wait = noCopy.filter(x => x !== p && !reqIds.includes(x)).map(x => nm(D.people[x]));
@@ -943,15 +981,29 @@
           !group ? h("button", { class: "btn", type: "button", disabled: work || !ok2 ? "disabled" : null, onclick: () => approveRecovery(p) }, work === "rec" ? "Devolvendo…" : "O código bate: devolver") : null,
           h("button", { class: "btn alt", type: "button", onclick: () => write("/rq/" + p, "DELETE") }, "Recusar")));
     };
+    const groupBox = list => {
+      analyzeGroup(list);
+      const names = list.map(x => nm(D.people[x])).join(" e ");
+      const st = GA.status;
+      return h("div", { class: "box " + (st === "exact" ? "ok" : "warnbox"), style: "margin-top:10px" },
+        h("p", { style: "margin:0 0 8px" }, h("b", {}, names + " perderam o acesso ao mesmo tempo.")),
+        st === "exact" ? [
+          h("p", { style: "margin:0 0 10px" }, GA.byRules ? "✅ Pelas regras do sorteio, só existe uma combinação possível: dá para devolver o resultado original de cada um."
+            : "✅ O que eles lembram confere com o sorteio: dá para devolver o resultado original de cada um."),
+          h("button", { class: "btn", type: "button", disabled: work ? "disabled" : null, onclick: () => approveGroup(list) }, work === "rec" ? "Devolvendo…" : "Os códigos batem: devolver para os " + list.length)]
+        : st === "ambiguous" ? [h("p", { style: "margin:0 0 6px" }, "O app sabe quais resultados eram deles, mas não qual era de quem, e não vai arriscar trocar."),
+            h("p", { style: "margin:0" }, "Peça para cada um informar, na tela do pedido, quem lembra ter tirado. Ninguém vê a resposta; o app só confere. Falta: " + GA.missing.map(x => nm(D.people[x])).join(", ") + "."),
+            h("p", { class: "hint", style: "margin:6px 0 0" }, "Se alguém não lembrar, não dá para recuperar o resultado original. A saída, nesse caso, é refazer o sorteio.")]
+        : st === "mismatch" ? h("p", { style: "margin:0" }, "O que eles lembram não fecha com o sorteio: alguém se confundiu. Peça para conferirem e informarem de novo. Nada foi devolvido.")
+        : st === "error" ? h("p", { style: "margin:0" }, "Não consegui conferir. Abra a festa no aparelho em que você entrou com a sua conta Google.")
+        : h("p", { style: "margin:0" }, "Conferindo…"));
+    };
     const recBox = h("div", { class: "box" },
       h("p", { style: "margin:0 0 6px" }, h("b", {}, "🛟 Quem perder o acesso")),
       h("label", { class: "chk" }, h("input", { type: "checkbox", checked: m.rec !== false ? "checked" : null, onchange: e => write("/meta/rec", "PUT", e.target.checked) }), "Deixar eu devolver o resultado para quem perder o acesso"),
       !recOn ? h("p", { class: "hint", style: "margin:4px 0 0" }, m.rec === false ? "Desligado." : "Preparando…")
       : reqs.length ? [reqs.map(reqCard),
-          group ? h("div", { class: "box warnbox", style: "margin-top:10px" },
-            h("p", { style: "margin:0 0 8px" }, h("b", {}, group.map(x => nm(D.people[x])).join(" e ") + " perderam o acesso ao mesmo tempo.")),
-            h("p", { style: "margin:0 0 10px" }, "O app sabe quais resultados eram desse grupo, mas não qual era de quem. Ele faz um mini-sorteio só entre eles. O resto da festa não muda. Se algum deles lembrar quem tinha tirado, pode sair diferente."),
-            h("button", { class: "btn", type: "button", disabled: work ? "disabled" : null, onclick: () => approveGroup(group) }, work === "rec" ? "Devolvendo…" : "Os códigos batem: devolver para os " + group.length)) : null]
+          group ? groupBox(group) : null]
       : h("p", { class: "hint", style: "margin:4px 0 0" }, "Ninguém pediu ajuda. Se alguém perder o acesso, o pedido aparece aqui."));
     const late = P.filter(e => !ids[e[0]]).map(e => nm(e[1]));
     const gone = Object.keys(ids).filter(x => !(D.people && D.people[x])).length;
