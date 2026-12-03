@@ -27,6 +27,16 @@
   let pv = null;
   /* recuperação: pedido de quem perdeu o acesso */
   let recovering = false;
+  /* código de confirmação (4 dígitos) derivado da chave do pedido: aparece na tela de quem pediu e no painel da organizadora */
+  const CODES = {};
+  function vcode(pk) {
+    if (!pk) return "····";
+    if (!CODES[pk]) {
+      CODES[pk] = "····";
+      sub.digest("SHA-256", ub(pk)).then(d => { CODES[pk] = String(new DataView(d).getUint32(0) % 10000).padStart(4, "0"); dirty = true; flush(); });
+    }
+    return CODES[pk];
+  }
 
   /* ---------- utilidades ---------- */
   const hx = b => Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
@@ -342,6 +352,16 @@
         .catch(() => { delete once[k + "opk"]; });
     }
     backfill();
+    /* meu pedido foi recusado (sumiu sem resultado): libera para pedir de novo, com o nome certo */
+    if (r.rq) {
+      const mineRq = D.rq && D.rq[r.rq.p] && U && D.rq[r.rq.p].u === U.uid;
+      if (mineRq && !r.rq.seen) { r.rq.seen = true; save(); }        // só conta como recusado depois de ver o pedido no banco
+      else if (!mineRq && r.rq.seen && !(D.rec && D.rec[r.rq.p])) {
+        r.rqOld = r.rq; delete r.rq; save();          // guarda a chave: o resultado ainda pode chegar
+        msg = "A organizadora recusou o pedido. Confira se tocou no seu nome e tente de novo.";
+      }
+    }
+    if (!r.rq && r.rqOld && D.rec && D.rec[r.rqOld.p]) { r.rq = r.rqOld; delete r.rqOld; save(); msg = ""; }
     /* meu pedido de recuperação foi aprovado: abre o resultado e vira link pessoal */
     if (r.rq && D.rec && D.rec[r.rq.p] && !once[k + "rec"]) {
       once[k + "rec"] = 1;
@@ -393,11 +413,38 @@
         target = left[0];
       }
       const box = await seal(rq.pk, { r: target, rd: m.round || "" });
-      await api("", "PATCH", { ["rec/" + p]: box, ["rq/" + p]: null });
+      await api("/rec/" + p, "PUT", box);            // primeiro o resultado, depois apaga o pedido
+      await api("/rq/" + p, "DELETE");
       msg = "Pronto! " + nm(D.people[p]) + " já pode ver o resultado de novo.";
     } catch (e) {
       msg = e.missing ? "Ainda falta alguém abrir o mural para liberar o resultado de " + nm(D.people[p]) + "." : "Não consegui recuperar este resultado.";
     }
+    work = ""; refresh(); render();
+  }
+  /* vários perderam juntos num sorteio sem cópias: redistribui entre eles os resultados que sobraram */
+  async function approveGroup(list) {
+    const r = R(), m = D.meta || {};
+    if (!r.osk) { msg = "Não encontrei a chave de recuperação neste aparelho. Entre com a mesma conta Google em que criou a festa."; render(); return; }
+    if (!confirm("Fazer um mini-sorteio entre " + list.map(x => nm(D.people[x])).join(", ") + "? O resto da festa não muda.")) return;
+    work = "rec"; msg = ""; render();
+    try {
+      const ids = Object.keys((m.drawn && m.drawn.ids) || {}), taken = new Set();
+      for (const id of ids) { if (list.includes(id)) continue; if (!(D.esc && D.esc[id])) throw new Error("falta"); taken.add((await unseal(r.osk, D.esc[id])).r); }
+      const left = ids.filter(id => !taken.has(id)), ex = D.ex || {};
+      const blocked = (a, b) => a === b || !!(ex[a] && ex[a][b]) || !!(ex[b] && ex[b][a]);
+      let map = null;
+      for (let t = 0; t < 5000 && !map; t++) {
+        const q = shuffle(left), mm = {}; let good = q.length === list.length;
+        list.forEach((a, i) => { if (!good || blocked(a, q[i])) good = false; else mm[a] = q[i]; });
+        if (good) map = mm;
+      }
+      if (!map) throw new Error("sem saída");
+      const u = {}, del = {};
+      for (const p of list) { u["rec/" + p] = await seal(D.rq[p].pk, { r: map[p], rd: m.round || "" }); del["rq/" + p] = null; }
+      await api("", "PATCH", u);                      // primeiro os resultados, depois apaga os pedidos
+      await api("", "PATCH", del);
+      msg = "Pronto! " + list.map(x => nm(D.people[x])).join(" e ") + " já podem ver o resultado de novo.";
+    } catch (e) { msg = "Não consegui fazer o mini-sorteio entre eles (alguma restrição impede). Nesse caso, refaça o sorteio."; }
     work = ""; refresh(); render();
   }
   async function requestRecovery(p) {
@@ -407,9 +454,14 @@
     work = "rq"; render();
     try {
       const kk = await genKeys();
+      CODES[kk.pk] = String(new DataView(await sub.digest("SHA-256", ub(kk.pk))).getUint32(0) % 10000).padStart(4, "0");
       await api("/rq/" + p, "PUT", { u: U.uid, pk: kk.pk, at: Date.now() });
-      r.rq = { p, sk: kk.sk }; save(); recovering = false;
-    } catch (e) { msg = "Não consegui enviar o pedido. Confira sua conexão."; }
+      r.rq = { p, sk: kk.sk, pk: kk.pk }; delete r.rqOld; recovering = false;
+      if (D.rq && D.rq[p] && D.rq[p].u === U.uid) r.rq.seen = true;   // o banco pode ter avisado antes desta linha
+      save();
+    } catch (e) {
+      msg = e.status === 401 || e.status === 403 ? "Já existe um pedido com o nome " + nm(D.people[p]) + ". Se não foi você, avise a organizadora." : "Não consegui enviar o pedido. Confira sua conexão.";
+    }
     work = ""; refresh(); render();
   }
 
@@ -726,12 +778,18 @@
     const canRecover = m.drawn && m.opk && m.rec !== false && P.length;
     if (r.rq && D.people && D.people[r.rq.p]) return h("div", { class: "box ok" },
       h("p", { style: "margin:0" }, h("b", {}, "⏳ Pedido enviado")),
-      h("p", { style: "margin:6px 0 0" }, "Agora avise a organizadora. Quando ela confirmar, seu resultado aparece aqui de novo."),
+      h("p", { style: "margin:6px 0 4px" }, "Seu código de confirmação:"),
+      h("div", { class: "code" }, vcode(r.rq.pk)),
+      h("p", { style: "margin:0" }, "Mande este código para a organizadora pelo seu WhatsApp. Quando ela confirmar, seu resultado aparece aqui de novo."),
       h("button", { class: "link", type: "button", onclick: () => { api("/rq/" + r.rq.p, "DELETE").catch(() => {}); delete r.rq; save(); render(); } }, "Cancelar pedido"));
     if (recovering && canRecover) return h("div", { class: "box join" },
       h("h2", { style: "margin-top:0" }, "🛟 Recuperar meu acesso"),
       h("p", {}, "Toque no seu nome. A organizadora confirma com você e devolve o seu resultado neste aparelho."),
-      h("div", { class: "row" }, P.filter(e => !LEGACY_ID.test(e[0])).map(e => h("button", { class: "btn alt", type: "button", disabled: work ? "disabled" : null, onclick: () => requestRecovery(e[0]) }, nm(e[1])))),
+      h("div", { class: "row" }, P.filter(e => !LEGACY_ID.test(e[0])).map(e => {
+        const busy = !!(D.rq && D.rq[e[0]]);
+        return h("button", { class: "btn alt", type: "button", disabled: work || busy ? "disabled" : null, onclick: () => requestRecovery(e[0]) }, nm(e[1]) + (busy ? " (pedido pendente)" : ""));
+      })),
+      h("p", { class: "err", "aria-live": "polite" }, msg),
       h("button", { class: "link", type: "button", onclick: () => { recovering = false; render(); } }, "Voltar"));
     return h("div", { class: "box join" }, [
       h("h2", { style: "margin-top:0" }, "🎁 Participe do sorteio"),
@@ -869,20 +927,31 @@
     const inDraw = Object.keys(ids).filter(x => D.people && D.people[x]);
     const noCopy = inDraw.filter(x => !(D.esc && D.esc[x]));
     const reqs = entries(D.rq).filter(e => e[1] && D.people && D.people[e[0]]);
+    const reqIds = reqs.map(e => e[0]);
     const ready = p => !!(D.esc && D.esc[p]) || noCopy.every(x => x === p);
+    /* perderam juntos: todos os que estão sem cópia pediram ajuda → mini-sorteio entre eles */
+    const group = noCopy.length > 1 && noCopy.every(x => reqIds.includes(x)) ? noCopy : null;
+    const reqCard = ([p, q]) => {
+      const ok2 = ready(p), wait = noCopy.filter(x => x !== p && !reqIds.includes(x)).map(x => nm(D.people[x]));
+      return h("div", { class: "mini", style: "margin-top:8px" },
+        h("span", {},
+          h("b", {}, nm(D.people[p]) + " perdeu o acesso"), " e pediu o resultado de volta.",
+          h("span", { style: "display:block;margin-top:6px" }, "Mande mensagem para o número de " + nm(D.people[p]) + " e peça o código que aparece na tela. Só devolva se for este:"),
+          h("span", { class: "code", style: "display:block;margin:4px 0 0" }, vcode(q.pk)),
+          !ok2 && !group ? h("span", { class: "hint", style: "display:block;margin-top:4px" }, "Para liberar, peça para abrirem o mural uma vez: " + wait.join(", ") + ".") : null),
+        h("span", { class: "row" },
+          !group ? h("button", { class: "btn", type: "button", disabled: work || !ok2 ? "disabled" : null, onclick: () => approveRecovery(p) }, work === "rec" ? "Devolvendo…" : "O código bate: devolver") : null,
+          h("button", { class: "btn alt", type: "button", onclick: () => write("/rq/" + p, "DELETE") }, "Recusar")));
+    };
     const recBox = h("div", { class: "box" },
       h("p", { style: "margin:0 0 6px" }, h("b", {}, "🛟 Quem perder o acesso")),
       h("label", { class: "chk" }, h("input", { type: "checkbox", checked: m.rec !== false ? "checked" : null, onchange: e => write("/meta/rec", "PUT", e.target.checked) }), "Deixar eu devolver o resultado para quem perder o acesso"),
       !recOn ? h("p", { class: "hint", style: "margin:4px 0 0" }, m.rec === false ? "Desligado." : "Preparando…")
-      : reqs.length ? reqs.map(([p]) => {
-          const ok2 = ready(p), wait = noCopy.filter(x => x !== p).map(x => nm(D.people[x]));
-          return h("div", { class: "mini", style: "margin-top:8px" },
-            h("span", {}, h("b", {}, nm(D.people[p]) + " perdeu o acesso"), " e pediu o resultado de volta. Confirme com a pessoa (por mensagem) que foi ela mesma.",
-              ok2 ? null : h("span", { class: "hint", style: "display:block;margin-top:4px" }, "Para liberar, peça para abrirem o mural uma vez: " + wait.join(", ") + ".")),
-            h("span", { class: "row" },
-              h("button", { class: "btn", type: "button", disabled: work || !ok2 ? "disabled" : null, onclick: () => approveRecovery(p) }, work === "rec" ? "Devolvendo…" : "Devolver resultado"),
-              h("button", { class: "btn alt", type: "button", onclick: () => write("/rq/" + p, "DELETE") }, "Recusar")));
-        })
+      : reqs.length ? [reqs.map(reqCard),
+          group ? h("div", { class: "box warnbox", style: "margin-top:10px" },
+            h("p", { style: "margin:0 0 8px" }, h("b", {}, group.map(x => nm(D.people[x])).join(" e ") + " perderam o acesso ao mesmo tempo.")),
+            h("p", { style: "margin:0 0 10px" }, "O app sabe quais resultados eram desse grupo, mas não qual era de quem. Ele faz um mini-sorteio só entre eles. O resto da festa não muda. Se algum deles lembrar quem tinha tirado, pode sair diferente."),
+            h("button", { class: "btn", type: "button", disabled: work ? "disabled" : null, onclick: () => approveGroup(group) }, work === "rec" ? "Devolvendo…" : "Os códigos batem: devolver para os " + group.length)) : null]
       : h("p", { class: "hint", style: "margin:4px 0 0" }, "Ninguém pediu ajuda. Se alguém perder o acesso, o pedido aparece aqui."));
     const late = P.filter(e => !ids[e[0]]).map(e => nm(e[1]));
     const gone = Object.keys(ids).filter(x => !(D.people && D.people[x])).length;
