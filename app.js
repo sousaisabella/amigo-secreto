@@ -23,6 +23,8 @@
   const dr = { n: "", w: "", d: "", p: "", f: "", lt: "", lu: "", q: {}, a: {} };
   /* links de resultado antigos (#x…) */
   let rec = null, bad = false, shown = false, loading = location.hash.length > 1;
+  /* link pessoal (#A…): abre o resultado em qualquer navegador, com a chave que vai no próprio link */
+  let pv = null;
 
   /* ---------- utilidades ---------- */
   const hx = b => Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
@@ -247,7 +249,8 @@
     if (prev && prev.uid === u.uid && prev.anon === u.anon) return;
     if (prev && prev.uid !== u.uid) { mine = { key: "" }; reveal = false; }
     if (!u.anon) syncAccount();
-    if (R() && !rec && !bad) { snap = ""; live(); }
+    if (pv) loadPersonal();
+    else if (R() && !rec && !bad) { snap = ""; live(); }
     render();
   }
   /* antes de trocar para uma conta Google que já existe, tira a pessoa anônima das festas (os dados vão junto) */
@@ -357,17 +360,38 @@
   }
   async function readHash() {
     const t = location.hash.slice(1);
-    rec = null; bad = false; shown = false;
+    rec = null; bad = false; shown = false; pv = null;
     if (!t) { loading = false; render(true); if (R()) live(); else stopLive(); return; }
     loading = true; render(true);
     const c = t.charAt(0);
     if (c === "x") { rec = await dec(t); bad = !rec; if (rec) stopLive(); }
+    else if (c === "A") {
+      try {
+        const o = JSON.parse(td.decode(ub64u(t.slice(1)))), k = /^[A-Za-z0-9_-]{43}$/;
+        if (!o || !/^[0-9a-f]{6,40}$/.test(o.r) || !/^[A-Za-z0-9]{10,40}$/.test(o.p) || !k.test(o.d) || !k.test(o.x) || !k.test(o.y)) throw 0;
+        pv = { room: o.r, p: o.p, sk: { kty: "EC", crv: "P-256", d: o.d, x: o.x, y: o.y, ext: true, key_ops: ["deriveBits"] }, done: false };
+        stopLive(); loadPersonal();
+      } catch (e) { bad = true; }
+    }
     else if (c === "J" || c === "j") {
       try { bad = !join(JSON.parse(td.decode(c === "J" ? ub64u(t.slice(1)) : ub(t.slice(1))))); } catch (e) { bad = true; }
       if (!bad) history.replaceState(null, "", BASE);
     } else bad = true;
     loading = false; render(true);
-    if (!rec && !bad) live();
+    if (!rec && !bad && !pv) live();
+  }
+  async function loadPersonal() {
+    const cur = pv;
+    if (!cur || cur.busy || cur.done || !U) return;
+    cur.busy = true;
+    try {
+      const d = await req("/rooms/" + cur.room);
+      cur.data = d && typeof d === "object" ? d : null;
+      const box = cur.data && cur.data.res && cur.data.res[cur.p];
+      if (box) { try { cur.r = await unseal(cur.sk, box); } catch (e) { cur.bad = true; } }
+    } catch (e) { cur.err = true; }
+    cur.busy = false; cur.done = true;
+    if (pv === cur) render();
   }
 
   /* ---------- criar festa (exige conta Google, contra abuso) ---------- */
@@ -431,13 +455,13 @@
   const inviteMsg = () => "🎄 " + title() + "! Entre no mural do amigo secreto: adicione sua dica de presente, vote no melhor dia e sugira local e comida:\n" + inviteLink();
   const drawnMsg = () => "🎅 O sorteio do " + title() + " saiu! Abra o mural para ver quem você tirou (só você vê):\n" + inviteLink();
   function wa(m) { window.open("https://wa.me/?text=" + encodeURIComponent(m), "_blank", "noopener"); }
-  function copy(text, btn, box) {
+  function copy(text, btn, box, done) {
     const fb = () => {
       if (box.querySelector("input.cp")) return;
       const i = h("input", { type: "text", class: "cp", readonly: "readonly", value: text.replace(/\n/g, " "), "aria-label": "Texto para copiar", style: "margin-top:8px" });
       box.append(i); i.focus(); i.select();
     };
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => { btn.textContent = "Copiado ✓"; }, fb); else fb();
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => { btn.textContent = "Copiado ✓"; if (done) setTimeout(done, 1200); }, fb); else fb();
   }
   function shareRow(fn) {
     const box = h("div", {}), dis = HOSTED ? null : "disabled";
@@ -487,6 +511,7 @@
       if (dr.w.trim()) p.w = dr.w.trim().slice(0, 120);
       await api("/people/" + uid, "PUT", p);
       r.sk = k.sk; r.skUid = uid; save(); dr.w = ""; dr.n = "";
+      try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) {}
       if (U && !U.anon) uapi("/" + r.room, "PATCH", { sk: k.sk, t: str(r.t, 50) || "" }).catch(() => {});
     } catch (e) { msg = e.status === 401 || e.status === 403 ? "Esta festa não aceita novas pessoas agora." : "Não consegui entrar. Confira sua conexão."; }
     work = ""; refresh(); render();
@@ -618,9 +643,7 @@
       if (D.meta && D.meta.drawn) return null;
       return h("div", { class: "box ok" },
         h("p", { style: "margin:0" }, h("b", {}, "✅ Você está no sorteio!")),
-        h("p", { style: "margin:6px 0 0" }, "Quando o organizador sortear, seu amigo secreto aparece aqui nesta página. Só você vai ver."),
-        U && U.anon ? h("p", { class: "hint", style: "margin-top:10px" }, "Quer abrir em outro aparelho? ",
-          h("button", { class: "link inline", type: "button", disabled: work ? "disabled" : null, onclick: async () => { work = "login"; render(); await google(); work = ""; render(); } }, "Entrar com Google")) : null);
+        h("p", { style: "margin:6px 0 0" }, "Quando o organizador sortear, seu amigo secreto aparece aqui nesta página. Só você vai ver."));
     }
     const r = R(), m = D.meta || {};
     if (!m.owner) return r.lorg ? null : h("div", { class: "box warnbox" }, h("p", { style: "margin:0" }, "Esta festa veio da versão anterior do app e está esperando o organizador reativá-la."));
@@ -664,6 +687,60 @@
       rows.length ? h("dl", {}, rows.map(x => [h("dt", {}, x[0]), h("dd", {}, x[1])])) : null,
       revealOpen() && rp && !revd ? h("button", { class: "btn wide", type: "button", onclick: () => { if (confirm("Mostrar para todo mundo no mural que você tirou " + nm(rp) + "?")) write("/rev/" + uid, "PUT", mine.r.r); } }, "🎉 Revelar no mural") : null,
       h("button", { class: "btn alt wide", type: "button", onclick: () => { reveal = false; render(); } }, "Esconder")];
+  }
+
+  function personalLink() {
+    const r = R(), sk = myKey(r);
+    if (!sk || !me()) return "";
+    return BASE + "#A" + b64u(te.encode(JSON.stringify({ r: r.room, p: PID(), d: sk.d, x: sk.x, y: sk.y })));
+  }
+  const keepMsg = () => "🔐 Meu link pessoal do " + title() + " (NÃO compartilhe: ele mostra quem eu tirei):\n" + personalLink();
+  function keepRow() {
+    const box = h("div", {}), dis = HOSTED ? null : "disabled";
+    const mark = () => { R().kept = true; save(); };
+    return [h("div", { class: "row" },
+      h("button", { class: "btn", type: "button", disabled: dis, onclick: () => { mark(); wa(keepMsg()); render(); } }, "Enviar para mim no WhatsApp"),
+      h("button", { class: "btn alt", type: "button", disabled: dis, onclick: e => { copy(personalLink(), e.currentTarget, box, () => { mark(); dirty = true; flush(); }); } }, "Copiar meu link")), box];
+  }
+  /* quem entrou sem login: o resultado depende deste navegador; insiste para guardar o acesso */
+  function keepBlock() {
+    const r = R();
+    if (!U || !U.anon || !me() || !myKey(r) || r.kept) return null;
+    return h("div", { class: "box warnbox" },
+      h("p", { style: "margin:0 0 6px" }, h("b", {}, "📌 Guarde seu acesso")),
+      h("p", { style: "margin:0 0 10px" }, "Você entrou sem login, então seu resultado fica só neste navegador. Se ele for limpo, ou se você abrir o site por outro app, o resultado some. Mande seu link pessoal para você mesmo (não compartilhe com ninguém):"),
+      keepRow(),
+      h("p", { class: "hint", style: "margin-top:10px" }, "Ou ",
+        h("button", { class: "link inline", type: "button", disabled: work ? "disabled" : null, onclick: async () => { work = "login"; render(); await google(); work = ""; render(); } }, "entre com o Google"),
+        " para ver em qualquer aparelho."));
+  }
+  function personalView() {
+    const head = h("p", { class: "hand" }, "🔐 Seu link pessoal");
+    const home = h("button", { class: "btn alt wide", type: "button", onclick: () => { history.replaceState(null, "", BASE); readHash(); } }, "Ir para o início");
+    if (authErr) return [head, h("p", { class: "err" }, "Não consegui conectar. Confira sua internet e recarregue a página.")];
+    if (!pv.done) return [head, h("p", {}, "Abrindo seu resultado…")];
+    const d = pv.data, me2 = d && d.people && d.people[pv.p], m = (d && d.meta) || {};
+    const t = str(m.t, 50) || "Amigo Secreto";
+    if (pv.err || !d) return [head, h("h1", {}, "Festa não encontrada"), h("p", {}, "Esta festa pode ter sido apagada pelo organizador."), home];
+    if (!me2) return [head, h("h1", {}, "🎄 " + t), h("p", {}, "Seu perfil não está mais nesta festa. Fale com o organizador."), home];
+    const openMural = h("button", { class: "btn alt wide", type: "button", onclick: () => {
+      const room = pv.room; history.replaceState(null, "", BASE); pv = null;
+      if (!S.rooms[room]) S.rooms[room] = { db: DB, room }; openRoom(room);
+    } }, "Ver o mural da festa");
+    if (!m.drawn) return [head, h("h1", {}, "🎄 " + t), h("p", {}, "Oi, " + nm(me2) + "! O sorteio ainda não aconteceu. Guarde este link: depois do sorteio, ele mostra quem você tirou, em qualquer navegador."), openMural];
+    if (!(d.res && d.res[pv.p])) return [head, h("h1", {}, "🎄 " + t), h("p", {}, "O sorteio foi feito sem você (você entrou depois). Peça ao organizador para refazer o sorteio."), openMural];
+    if (pv.bad || !pv.r) return [head, h("h1", {}, "🎄 " + t), h("p", {}, "Este link não abre o seu resultado. Confira se é o link mais recente que você guardou."), home];
+    const rp = d.people && d.people[pv.r.r];
+    if (!shown) return [head, h("h1", {}, "🎄 " + t),
+      h("p", {}, "Só " + nm(me2) + " deve ver a próxima tela. Confira se ninguém está olhando."),
+      h("button", { class: "btn wide", type: "button", onclick: () => { shown = true; render(); } }, "🎁 Mostrar quem eu tirei"), openMural];
+    const rows = [];
+    if (rp) { rows.push(["Dica", str(rp.w, 120) || "Não deixou dica. Vale a criatividade ✨"]); const lk = linkList(rp); if (lk) rows.push(["Lista", lk]); }
+    if (m.v) rows.push(["Valor", str(m.v, 40)]);
+    return [head, h("h1", {}, "🎄 " + t),
+      h("div", { class: "tag" }, h("small", {}, nm(me2) + ", você tirou"), h("strong", {}, rp ? nm(rp) : "Alguém que saiu da festa")),
+      rows.length ? h("dl", {}, rows.map(x => [h("dt", {}, x[0]), h("dd", {}, x[1])])) : null,
+      h("button", { class: "btn alt wide", type: "button", onclick: () => { shown = false; render(); } }, "Esconder"), openMural];
   }
 
   function playlistBlock() {
@@ -721,6 +798,7 @@
         h("a", { class: "link", href: "privacidade.html", style: "display:inline-flex;align-items:center" }, "Privacidade")),
       det("opts", "⚙️ Mais opções",
         account(),
+        U && U.anon && me() && myKey(R()) ? [h("p", { class: "hint", style: "margin:8px 0 6px" }, "🔐 Seu link pessoal: abre seu resultado em qualquer navegador. Não compartilhe."), keepRow()] : null,
         h("div", { class: "col" },
           me() ? h("button", { class: "link", type: "button", onclick: eraseMe }, "Apagar meus dados desta festa") : null,
           org ? h("button", { class: "link danger", type: "button", onclick: eraseRoom }, "Apagar a festa para todo mundo") : null,
@@ -760,7 +838,7 @@
           write("/meta/pv", "PUT", inv, () => { msg = ""; });
         } })));
     else if (m.v) out.push(h("p", {}, "Valor sugerido: ", h("b", {}, str(m.v, 40))));
-    out.push(joinBlock(), resultBlock(), playlistBlock(),
+    out.push(joinBlock(), resultBlock(), keepBlock(), playlistBlock(),
       h("h2", {}, "🎁 Quem participa (" + n + ")"),
       n ? [h("p", { class: "hint", style: "margin:0 0 4px" }, "Dicas de presente de quem quis deixar uma."), h("ul", {}, P.map(personCard))] : h("p", { class: "hint" }, "Ninguém entrou ainda."),
       pollSection("📅 Qual dia?", "d", "date", "", "Sugira uma data e todo mundo vota nos dias que preferir."),
@@ -818,6 +896,7 @@
     let c;
     if (loading) c = [h("p", {}, "Abrindo…")];
     else if (rec) c = recView();
+    else if (pv) c = personalView();
     else if (bad) c = [h("h1", {}, "Link inválido"), h("p", {}, "Este link está incompleto, foi alterado ou é de outro site. Peça ao organizador para enviar de novo."),
       h("button", { class: "btn alt wide", type: "button", onclick: () => { history.replaceState(null, "", BASE); readHash(); } }, "Ir para o início")];
     else if (R()) c = roomView();
